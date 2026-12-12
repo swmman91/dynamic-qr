@@ -243,7 +243,7 @@
   }
 
   function runPublicScan(id) {
-    showScanMessage('轉緊去目的地…');
+    showScanMessage('Loading');
     api('scan', { id: id }).then(function (res) {
       if (!res || !res.ok || !res.destination) {
         showScanMessage((res && res.error) || '未能轉址。');
@@ -254,7 +254,7 @@
         showScanMessage('目的地網址無效。');
         return;
       }
-      showScanMessage('轉緊去目的地…', dest);
+      showScanMessage('Loading');
       location.replace(dest);
     }).catch(function (err) {
       showScanMessage(String(err && err.message ? err.message : err));
