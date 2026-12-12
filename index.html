@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0f0f12">
+<title>動態 QR</title>
+<style>
+  :root {
+    --bg: #0f0f12;
+    --card: #1a1a1f;
+    --text: #f4f4f5;
+    --muted: #a1a1aa;
+    --line: #2a2a32;
+    --accent: #f97316;
+    --accent2: #fb923c;
+    --ok: #22c55e;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", "PingFang HK", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+  }
+  header {
+    padding: 20px 16px 8px;
+    max-width: 720px;
+    margin: 0 auto;
+  }
+  h1 { margin: 0; font-size: 1.6rem; letter-spacing: 0.02em; }
+  .sub { color: var(--muted); font-size: 0.9rem; margin-top: 6px; }
+  main { max-width: 720px; margin: 0 auto; padding: 8px 16px 48px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 14px;
+    margin-top: 12px;
+  }
+  label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; }
+  input[type=text], input[type=url], input[type=password] {
+    width: 100%;
+    padding: 12px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: #121216;
+    color: var(--text);
+    font-size: 1rem;
+    margin-bottom: 10px;
+  }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  button, .btn {
+    appearance: none;
+    border: 0;
+    border-radius: 999px;
+    padding: 10px 16px;
+    font-size: 0.95rem;
+    font-weight: 600;
+    cursor: pointer;
+    background: var(--accent);
+    color: #111;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+  }
+  button.secondary, .btn.secondary {
+    background: transparent;
+    color: var(--text);
+    border: 1px solid var(--line);
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .status {
+    margin-top: 10px;
+    font-size: 0.9rem;
+    color: var(--muted);
+    min-height: 1.2em;
+  }
+  .status.err { color: var(--danger); }
+  .status.ok { color: var(--ok); }
+  .code {
+    display: grid;
+    grid-template-columns: 120px 1fr;
+    gap: 12px;
+    align-items: start;
+  }
+  @media (max-width: 560px) {
+    .code { grid-template-columns: 1fr; }
+  }
+  .qrbox {
+    background: #fff;
+    border-radius: 12px;
+    padding: 8px;
+    width: 120px;
+    height: 120px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .qrbox img { width: 104px; height: 104px; }
+  .meta h2 { margin: 0 0 6px; font-size: 1.05rem; }
+  .meta .dest { color: var(--muted); font-size: 0.85rem; word-break: break-all; }
+  .meta .stats { margin-top: 8px; font-size: 0.9rem; }
+  .pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #22222a;
+    font-size: 0.8rem;
+    margin-right: 6px;
+  }
+  .pill.on { color: var(--ok); }
+  .pill.off { color: var(--danger); }
+  .actions { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .editbox { margin-top: 10px; display: none; }
+  .editbox.show { display: block; }
+  .scanurl {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.75rem;
+    color: var(--accent2);
+    word-break: break-all;
+    margin-top: 6px;
+  }
+  .gate { padding: 8px 0 4px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>動態 QR</h1>
+  <div class="sub">改目的地唔使換碼 · 睇掃碼次數 · Safari 可用</div>
+</header>
+<main>
+  <div id="gate" class="card gate">
+    <label for="adminKey">管理密鑰</label>
+    <input id="adminKey" type="password" autocomplete="current-password" placeholder="輸入管理密鑰">
+    <div class="row">
+      <button id="unlockBtn" type="button">解鎖管理</button>
+    </div>
+    <div class="status" id="gateMsg">呢頁唔再經 Apps Script，所以 Safari 開到。掃碼轉址仍然用舊連結。</div>
+  </div>
+
+  <section id="admin" class="hidden">
+    <div class="card">
+      <label for="name">名稱</label>
+      <input id="name" type="text" placeholder="例如：優先訂票表格" maxlength="80">
+      <label for="destination">目的地網址</label>
+      <input id="destination" type="url" placeholder="https://...">
+      <div class="row">
+        <button id="createBtn" type="button">新增 QR</button>
+        <button id="refreshBtn" class="secondary" type="button">重新整理</button>
+        <button id="lockBtn" class="secondary" type="button">鎖上</button>
+      </div>
+      <div class="status" id="createStatus"></div>
+    </div>
+    <div id="list"></div>
+  </section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
+<script>
+(function () {
+  var API_BASE = "https://script.google.com/macros/s/AKfycbxN53aXhdV4skqX7gIC4II1eAlO1pYFYMBGJ55WfwcNKb1nfdImwx6Lh9_4ndQRQkmX3g/exec";
+  var KEY_STORE = 'dynamicQrAdminKey';
+  var state = { webAppUrl: API_BASE, codes: [], key: '' };
+
+  function $(id) { return document.getElementById(id); }
+  function setStatus(el, msg, kind) {
+    el.textContent = msg || '';
+    el.className = 'status' + (kind ? ' ' + kind : '');
+  }
+
+  function api(action, params) {
+    params = params || {};
+    var q = ['action=' + encodeURIComponent(action)];
+    Object.keys(params).forEach(function (k) {
+      if (params[k] === undefined || params[k] === null) return;
+      q.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(params[k])));
+    });
+    if (state.key) q.push('key=' + encodeURIComponent(state.key));
+    var url = API_BASE + (API_BASE.indexOf('?') >= 0 ? '&' : '?') + q.join('&');
+    return new Promise(function (resolve, reject) {
+      var cb = 'qrCb' + String(Date.now()) + Math.floor(Math.random() * 10000);
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('請求逾時：Apps Script API 冇回應'));
+      }, 45000);
+      function cleanup() {
+        clearTimeout(timer);
+        try { delete window[cb]; } catch (e) { window[cb] = undefined; }
+        if (script && script.parentNode) script.parentNode.removeChild(script);
+      }
+      window[cb] = function (data) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(data);
+      };
+      var script = document.createElement('script');
+      script.async = true;
+      script.src = url + '&callback=' + encodeURIComponent(cb);
+      script.onerror = function () {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('載入 API 失敗'));
+      };
+      document.head.appendChild(script);
+    });
+  }
+
+  function scanUrl(id) {
+    var base = state.webAppUrl || API_BASE;
+    return base + (base.indexOf('?') >= 0 ? '&' : '?') + 'r=' + encodeURIComponent(id);
+  }
+
+  function blobToDataUrl(blob, cb) {
+    var reader = new FileReader();
+    reader.onload = function () { cb(String(reader.result || '')); };
+    reader.onerror = function () { cb(''); };
+    reader.readAsDataURL(blob);
+  }
+
+  function qrDataUrl(text, cb) {
+    function fallback() {
+      fetch('https://api.qrserver.com/v1/create-qr-code/?size=512x512&data=' + encodeURIComponent(text))
+        .then(function (r) { return r.blob(); })
+        .then(function (blob) { blobToDataUrl(blob, cb); })
+        .catch(function () {
+          cb('https://api.qrserver.com/v1/create-qr-code/?size=512x512&data=' + encodeURIComponent(text));
+        });
+    }
+    if (window.QRCode && QRCode.toDataURL) {
+      QRCode.toDataURL(text, { width: 512, margin: 1 }, function (err, url) {
+        if (err || !url) fallback();
+        else cb(url);
+      });
+    } else {
+      fallback();
+    }
+  }
+
+  function pngToJpeg(dataUrl, cb) {
+    var img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = function () {
+      try {
+        var canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || img.width || 512;
+        canvas.height = img.naturalHeight || img.height || 512;
+        var ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0);
+        cb(canvas.toDataURL('image/jpeg', 0.95));
+      } catch (e) {
+        cb('');
+      }
+    };
+    img.onerror = function () { cb(''); };
+    img.src = dataUrl;
+  }
+
+  function svgDataUrl(svg) {
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  }
+
+  function qrSvg(text, cb) {
+    function fallback() {
+      fetch('https://api.qrserver.com/v1/create-qr-code/?size=512x512&format=svg&data=' + encodeURIComponent(text))
+        .then(function (r) { return r.text(); })
+        .then(function (svgText) { cb(svgText && svgText.indexOf('<svg') >= 0 ? svgDataUrl(svgText) : ''); })
+        .catch(function () { cb(''); });
+    }
+    if (window.QRCode && QRCode.toString) {
+      QRCode.toString(text, { type: 'svg', width: 512, margin: 1 }, function (err, svg) {
+        if (err || !svg) fallback();
+        else cb(svgDataUrl(svg));
+      });
+    } else {
+      fallback();
+    }
+  }
+
+  function render() {
+    var list = $('list');
+    list.innerHTML = '';
+    if (!state.codes.length) {
+      list.innerHTML = '<div class="card"><div class="sub">未有 QR code。上面填完就可以新增。</div></div>';
+      return;
+    }
+    state.codes.forEach(function (c) {
+      var card = document.createElement('div');
+      card.className = 'card';
+      var url = scanUrl(c.id);
+      card.innerHTML =
+        '<div class="code">' +
+          '<div class="qrbox"><img alt="QR" data-qr="' + c.id + '"></div>' +
+          '<div class="meta">' +
+            '<h2></h2>' +
+            '<div class="dest"></div>' +
+            '<div class="stats">' +
+              '<span class="pill">掃過 <strong class="scans"></strong> 次</span>' +
+              '<span class="pill active"></span>' +
+            '</div>' +
+            '<div class="scanurl"></div>' +
+            '<div class="actions">' +
+              '<button type="button" class="secondary btn-copy">複製掃碼連結</button>' +
+              '<a class="btn secondary btn-dl-jpg" download="' + c.id + '-qr.jpg">下載 JPG</a>' +
+              '<a class="btn secondary btn-dl-png" download="' + c.id + '-qr.png">下載 PNG</a>' +
+              '<a class="btn secondary btn-dl-svg" download="' + c.id + '-qr.svg">下載 SVG</a>' +
+              '<button type="button" class="secondary btn-edit">改目的地</button>' +
+              '<button type="button" class="secondary btn-toggle"></button>' +
+            '</div>' +
+            '<div class="editbox">' +
+              '<label>新目的地</label>' +
+              '<input type="url" class="edit-dest">' +
+              '<div class="row"><button type="button" class="btn-save">儲存</button></div>' +
+              '<div class="status edit-status"></div>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+      card.querySelector('h2').textContent = c.name || c.id;
+      card.querySelector('.dest').textContent = c.destination;
+      card.querySelector('.scans').textContent = String(c.scans || 0);
+      var activePill = card.querySelector('.pill.active');
+      activePill.textContent = c.active ? '啟用中' : '已停用';
+      activePill.className = 'pill active ' + (c.active ? 'on' : 'off');
+      card.querySelector('.scanurl').textContent = url;
+      card.querySelector('.edit-dest').value = c.destination;
+      card.querySelector('.btn-toggle').textContent = c.active ? '停用' : '啟用';
+
+      qrDataUrl(url, function (dataUrl) {
+        var img = card.querySelector('img');
+        img.src = dataUrl;
+        card.querySelector('.btn-dl-png').href = dataUrl;
+        pngToJpeg(dataUrl, function (jpgUrl) {
+          if (jpgUrl) card.querySelector('.btn-dl-jpg').href = jpgUrl;
+        });
+      });
+      qrSvg(url, function (svgUrl) {
+        if (svgUrl) card.querySelector('.btn-dl-svg').href = svgUrl;
+      });
+
+      card.querySelector('.btn-copy').onclick = function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url).then(function () {
+            setStatus($('createStatus'), '已複製掃碼連結', 'ok');
+          });
+        } else {
+          prompt('複製呢條連結', url);
+        }
+      };
+      card.querySelector('.btn-edit').onclick = function () {
+        card.querySelector('.editbox').classList.toggle('show');
+      };
+      card.querySelector('.btn-save').onclick = function () {
+        var dest = card.querySelector('.edit-dest').value.trim();
+        var st = card.querySelector('.edit-status');
+        setStatus(st, '儲存中…');
+        api('updateDestination', { id: c.id, destination: dest }).then(function (res) {
+          if (!res || !res.ok) throw new Error((res && res.error) || '儲存失敗');
+          setStatus(st, '已更新目的地', 'ok');
+          return load();
+        }).catch(function (err) {
+          setStatus(st, String(err && err.message ? err.message : err), 'err');
+        });
+      };
+      card.querySelector('.btn-toggle').onclick = function () {
+        api('setActive', { id: c.id, active: c.active ? 'false' : 'true' }).then(function (res) {
+          if (!res || !res.ok) throw new Error((res && res.error) || '更新失敗');
+          return load();
+        }).catch(function (err) {
+          setStatus($('createStatus'), String(err && err.message ? err.message : err), 'err');
+        });
+      };
+      list.appendChild(card);
+    });
+  }
+
+  function showAdmin() {
+    $('gate').classList.add('hidden');
+    $('admin').classList.remove('hidden');
+  }
+
+  function showGate(msg, kind) {
+    $('admin').classList.add('hidden');
+    $('gate').classList.remove('hidden');
+    if (msg) setStatus($('gateMsg'), msg, kind || 'err');
+  }
+
+  function load() {
+    setStatus($('createStatus'), '載入中…');
+    return api('list').then(function (res) {
+      if (!res || !res.ok) throw new Error((res && res.error) || '載入失敗');
+      state.webAppUrl = res.webAppUrl || API_BASE;
+      state.codes = res.codes || [];
+      showAdmin();
+      setStatus($('createStatus'), '已載入 ' + state.codes.length + ' 個', 'ok');
+      render();
+      return res;
+    }).catch(function (err) {
+      showGate(String(err && err.message ? err.message : err), 'err');
+      throw err;
+    });
+  }
+
+  function unlock() {
+    var key = $('adminKey').value.trim();
+    if (!key) {
+      setStatus($('gateMsg'), '請輸入管理密鑰', 'err');
+      return;
+    }
+    state.key = key;
+    setStatus($('gateMsg'), '核對中…');
+    load().then(function () {
+      try { sessionStorage.setItem(KEY_STORE, key); } catch (e) {}
+      setStatus($('gateMsg'), '已解鎖', 'ok');
+    }).catch(function () {
+      state.key = '';
+      try { sessionStorage.removeItem(KEY_STORE); } catch (e) {}
+    });
+  }
+
+  $('unlockBtn').onclick = unlock;
+  $('adminKey').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') unlock();
+  });
+  $('createBtn').onclick = function () {
+    var name = $('name').value.trim();
+    var destination = $('destination').value.trim();
+    $('createBtn').disabled = true;
+    setStatus($('createStatus'), '建立中…');
+    api('create', { name: name, destination: destination }).then(function (res) {
+      $('createBtn').disabled = false;
+      if (!res || !res.ok) throw new Error((res && res.error) || '建立失敗');
+      $('name').value = '';
+      $('destination').value = '';
+      setStatus($('createStatus'), '已新增：' + (res.code && res.code.id ? res.code.id : ''), 'ok');
+      return load();
+    }).catch(function (err) {
+      $('createBtn').disabled = false;
+      setStatus($('createStatus'), String(err && err.message ? err.message : err), 'err');
+    });
+  };
+  $('refreshBtn').onclick = function () { load().catch(function () {}); };
+  $('lockBtn').onclick = function () {
+    state.key = '';
+    state.codes = [];
+    try { sessionStorage.removeItem(KEY_STORE); } catch (e) {}
+    $('adminKey').value = '';
+    showGate('已鎖上。再輸入密鑰先可以管理。', 'ok');
+  };
+
+  try {
+    var saved = sessionStorage.getItem(KEY_STORE) || '';
+    if (saved) {
+      state.key = saved;
+      $('adminKey').value = saved;
+      load().catch(function () {});
+    }
+  } catch (e) {}
+})();
+</script>
+</body>
+</html>
