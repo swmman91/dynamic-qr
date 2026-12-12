@@ -312,6 +312,397 @@
     img.src = dataUrl;
   }
 
+  // ---- Transparent PNG + ZIP helpers ----
+  function dataUrlToBytes(dataUrl) {
+    var comma = dataUrl.indexOf(',');
+    if (comma < 0) return null;
+    var meta = dataUrl.slice(0, comma);
+    var payload = dataUrl.slice(comma + 1);
+    if (/;base64/i.test(meta)) {
+      var bin = atob(payload);
+      var out = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    var text = decodeURIComponent(payload);
+    return new TextEncoder().encode(text);
+  }
+
+  function bytesToBase64(bytes) {
+    var s = '';
+    for (var i = 0; i < bytes.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(s);
+  }
+
+  function bytesToDataUrl(bytes, mime) {
+    return 'data:' + mime + ';base64,' + bytesToBase64(bytes);
+  }
+
+  // Returns PNG bytes of the source, fetching remote (qrserver) URLs when needed.
+  function sourcePngBytes(src) {
+    if (!src) return Promise.reject(new Error('no source'));
+    if (src.indexOf('data:') === 0) {
+      var b = dataUrlToBytes(src);
+      return b ? Promise.resolve(b) : Promise.reject(new Error('bad data url'));
+    }
+    return fetch(src, { mode: 'cors' }).then(function (r) {
+      if (!r.ok) throw new Error('fetch ' + r.status);
+      return r.arrayBuffer();
+    }).then(function (buf) { return new Uint8Array(buf); });
+  }
+
+  var CRC_TABLE = null;
+  function crc32(bytes) {
+    if (!CRC_TABLE) {
+      CRC_TABLE = new Uint32Array(256);
+      for (var n = 0; n < 256; n++) {
+        var c = n;
+        for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        CRC_TABLE[n] = c >>> 0;
+      }
+    }
+    var crc = 0xFFFFFFFF;
+    for (var i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function adler32(bytes) {
+    var a = 1, b = 0;
+    for (var i = 0; i < bytes.length; i++) {
+      a = (a + bytes[i]) % 65521;
+      b = (b + a) % 65521;
+    }
+    return ((b << 16) | a) >>> 0;
+  }
+
+  function inflateZlib(bytes) {
+    if (typeof DecompressionStream === 'undefined') return Promise.reject(new Error('DecompressionStream unavailable'));
+    var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+    return new Response(stream).arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
+  }
+
+  function paethPredictor(a, b, c) {
+    var p = a + b - c;
+    var pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+  }
+
+  // Minimal PNG decoder (non-interlaced, bit depths 1/2/4/8/16, colour types 0/2/3/4/6).
+  function decodePng(bytes) {
+    var sig = [137, 80, 78, 71, 13, 10, 26, 10];
+    for (var s = 0; s < 8; s++) if (bytes[s] !== sig[s]) return Promise.reject(new Error('not png'));
+    var dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    var pos = 8;
+    var ihdr = null, plte = null, trns = null;
+    var idat = [];
+    while (pos + 8 <= bytes.length) {
+      var len = dv.getUint32(pos);
+      var type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+      var data = bytes.subarray(pos + 8, pos + 8 + len);
+      if (type === 'IHDR') {
+        var hv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        ihdr = { width: hv.getUint32(0), height: hv.getUint32(4), depth: data[8], color: data[9], interlace: data[12] };
+      } else if (type === 'PLTE') {
+        plte = data;
+      } else if (type === 'tRNS') {
+        trns = data;
+      } else if (type === 'IDAT') {
+        idat.push(data);
+      } else if (type === 'IEND') {
+        break;
+      }
+      pos += 12 + len;
+    }
+    if (!ihdr) return Promise.reject(new Error('no IHDR'));
+    if (ihdr.interlace) return Promise.reject(new Error('interlaced png'));
+    var total = 0;
+    idat.forEach(function (d) { total += d.length; });
+    var z = new Uint8Array(total);
+    var off = 0;
+    idat.forEach(function (d) { z.set(d, off); off += d.length; });
+    return inflateZlib(z).then(function (raw) {
+      var w = ihdr.width, h = ihdr.height, depth = ihdr.depth, color = ihdr.color;
+      var channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[color];
+      if (!channels) throw new Error('bad colour type');
+      var bitsPerPixel = channels * depth;
+      var stride = Math.ceil(w * bitsPerPixel / 8);
+      var bpp = Math.max(1, Math.ceil(bitsPerPixel / 8));
+      var out = new Uint8Array(stride * h);
+      var p = 0;
+      for (var y = 0; y < h; y++) {
+        var filter = raw[p++];
+        var row = y * stride;
+        var prev = row - stride;
+        for (var x = 0; x < stride; x++) {
+          var v = raw[p++];
+          var left = x >= bpp ? out[row + x - bpp] : 0;
+          var up = y > 0 ? out[prev + x] : 0;
+          var ul = (y > 0 && x >= bpp) ? out[prev + x - bpp] : 0;
+          if (filter === 1) v += left;
+          else if (filter === 2) v += up;
+          else if (filter === 3) v += (left + up) >> 1;
+          else if (filter === 4) v += paethPredictor(left, up, ul);
+          out[row + x] = v & 255;
+        }
+      }
+      function sample(rowStart, index) {
+        if (depth === 8) return out[rowStart + index];
+        if (depth === 16) return out[rowStart + index * 2];
+        var bit = index * depth;
+        var byte = out[rowStart + (bit >> 3)];
+        var shift = 8 - depth - (bit & 7);
+        return (byte >> shift) & ((1 << depth) - 1);
+      }
+      var maxVal = (1 << Math.min(depth, 8)) - 1;
+      var rgba = new Uint8Array(w * h * 4);
+      for (var yy = 0; yy < h; yy++) {
+        var rs = yy * stride;
+        for (var xx = 0; xx < w; xx++) {
+          var o = (yy * w + xx) * 4;
+          var r, g, b, a = 255;
+          if (color === 3) {
+            var idx = sample(rs, xx);
+            r = plte ? plte[idx * 3] : 0;
+            g = plte ? plte[idx * 3 + 1] : 0;
+            b = plte ? plte[idx * 3 + 2] : 0;
+            if (trns && idx < trns.length) a = trns[idx];
+          } else if (color === 0 || color === 4) {
+            var gv = sample(rs, xx * channels);
+            var g8 = depth < 8 ? Math.round(gv * 255 / maxVal) : gv;
+            r = g8; g = g8; b = g8;
+            if (color === 4) {
+              var av = sample(rs, xx * channels + 1);
+              a = depth === 16 ? av : av;
+            }
+            if (color === 0 && trns && trns.length >= 2) {
+              var key = (trns[0] << 8) | trns[1];
+              var rawg = depth === 16 ? ((out[rs + xx * 2] << 8) | out[rs + xx * 2 + 1]) : gv;
+              if (rawg === key) a = 0;
+            }
+          } else {
+            r = sample(rs, xx * channels);
+            g = sample(rs, xx * channels + 1);
+            b = sample(rs, xx * channels + 2);
+            if (color === 6) a = sample(rs, xx * channels + 3);
+            if (color === 2 && trns && trns.length >= 6) {
+              var kr = (trns[0] << 8) | trns[1], kg = (trns[2] << 8) | trns[3], kb = (trns[4] << 8) | trns[5];
+              var base = rs + xx * channels * (depth === 16 ? 2 : 1);
+              var rr = depth === 16 ? ((out[base] << 8) | out[base + 1]) : r;
+              var gg = depth === 16 ? ((out[base + 2] << 8) | out[base + 3]) : g;
+              var bb = depth === 16 ? ((out[base + 4] << 8) | out[base + 5]) : b;
+              if (rr === kr && gg === kg && bb === kb) a = 0;
+            }
+          }
+          rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = a;
+        }
+      }
+      return { width: w, height: h, data: rgba };
+    });
+  }
+
+  // Light / already-transparent pixels become fully transparent; dark pixels become opaque black.
+  function makePixelsTransparent(rgba) {
+    for (var i = 0; i < rgba.length; i += 4) {
+      var a = rgba[i + 3];
+      var lum = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+      if (a < 128 || lum >= 160) {
+        rgba[i] = 0; rgba[i + 1] = 0; rgba[i + 2] = 0; rgba[i + 3] = 0;
+      } else {
+        rgba[i] = 0; rgba[i + 1] = 0; rgba[i + 2] = 0; rgba[i + 3] = 255;
+      }
+    }
+    return rgba;
+  }
+
+  function pngChunk(type, data) {
+    var out = new Uint8Array(12 + data.length);
+    var dv = new DataView(out.buffer);
+    dv.setUint32(0, data.length);
+    for (var i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(data, 8);
+    dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+    return out;
+  }
+
+  // Encode RGBA pixels as a PNG using uncompressed (stored) deflate blocks.
+  function encodePngRgba(width, height, rgba) {
+    var stride = width * 4;
+    var rawLen = (stride + 1) * height;
+    var raw = new Uint8Array(rawLen);
+    for (var y = 0; y < height; y++) {
+      raw[y * (stride + 1)] = 0;
+      raw.set(rgba.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+    }
+    var blocks = Math.max(1, Math.ceil(rawLen / 65535));
+    var z = new Uint8Array(2 + blocks * 5 + rawLen + 4);
+    z[0] = 0x78; z[1] = 0x01;
+    var zp = 2, rp = 0;
+    for (var bIdx = 0; bIdx < blocks; bIdx++) {
+      var n = Math.min(65535, rawLen - rp);
+      z[zp++] = (bIdx === blocks - 1) ? 1 : 0;
+      z[zp++] = n & 255; z[zp++] = (n >> 8) & 255;
+      var nl = (~n) & 0xFFFF;
+      z[zp++] = nl & 255; z[zp++] = (nl >> 8) & 255;
+      z.set(raw.subarray(rp, rp + n), zp);
+      zp += n; rp += n;
+    }
+    var ad = adler32(raw);
+    z[zp++] = (ad >>> 24) & 255; z[zp++] = (ad >>> 16) & 255; z[zp++] = (ad >>> 8) & 255; z[zp++] = ad & 255;
+    var ihdr = new Uint8Array(13);
+    var iv = new DataView(ihdr.buffer);
+    iv.setUint32(0, width); iv.setUint32(4, height);
+    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    var parts = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', ihdr), pngChunk('IDAT', z.subarray(0, zp)), pngChunk('IEND', new Uint8Array(0))];
+    var size = parts.reduce(function (s, p) { return s + p.length; }, 0);
+    var png = new Uint8Array(size);
+    var o = 0;
+    parts.forEach(function (p) { png.set(p, o); o += p.length; });
+    return png;
+  }
+
+  function transparentViaDecoder(src) {
+    return sourcePngBytes(src).then(decodePng).then(function (img) {
+      makePixelsTransparent(img.data);
+      return bytesToDataUrl(encodePngRgba(img.width, img.height, img.data), 'image/png');
+    });
+  }
+
+  function transparentViaCanvas(src) {
+    return sourcePngBytes(src).then(function (bytes) {
+      var localUrl = bytesToDataUrl(bytes, 'image/png');
+      return new Promise(function (resolve, reject) {
+        var img = new Image();
+        img.onload = function () {
+          try {
+            var canvas = document.createElement('canvas');
+            var w = img.naturalWidth || img.width || 512;
+            var h = img.naturalHeight || img.height || 512;
+            canvas.width = w;
+            canvas.height = h;
+            var ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, w, h);
+            var imageData = ctx.getImageData(0, 0, w, h);
+            makePixelsTransparent(imageData.data);
+            ctx.putImageData(imageData, 0, 0);
+            var out = canvas.toDataURL('image/png');
+            if (out && out.indexOf('data:image/png') === 0) resolve(out);
+            else reject(new Error('canvas png failed'));
+          } catch (e) {
+            reject(e);
+          }
+        };
+        img.onerror = function () { reject(new Error('image load failed')); };
+        img.src = localUrl;
+      });
+    });
+  }
+
+  function makeTransparentPng(src) {
+    return transparentViaCanvas(src).catch(function () {
+      return transparentViaDecoder(src);
+    });
+  }
+
+  function svgHrefToBytes(href) {
+    if (!href) return Promise.reject(new Error('no svg'));
+    if (href.indexOf('data:') === 0) {
+      var b = dataUrlToBytes(href);
+      return b ? Promise.resolve(b) : Promise.reject(new Error('bad svg data url'));
+    }
+    return fetch(href, { mode: 'cors' }).then(function (r) { return r.arrayBuffer(); }).then(function (buf) { return new Uint8Array(buf); });
+  }
+
+  // Build a ZIP (stored, no compression) with a single entry.
+  function zipStore(name, data) {
+    var nameBytes = new TextEncoder().encode(name);
+    var crc = crc32(data);
+    var local = new Uint8Array(30 + nameBytes.length);
+    var lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0x0021, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    local.set(nameBytes, 30);
+
+    var central = new Uint8Array(46 + nameBytes.length);
+    var cv = new DataView(central.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x0021, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, data.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, 0, true);
+    central.set(nameBytes, 46);
+
+    var end = new Uint8Array(22);
+    var ev = new DataView(end.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, 1, true);
+    ev.setUint16(10, 1, true);
+    ev.setUint32(12, central.length, true);
+    ev.setUint32(16, local.length + data.length, true);
+
+    return new Blob([local, data, central, end], { type: 'application/zip' });
+  }
+
+  function isAppleTouch() {
+    return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }
+
+  function downloadBlob(blob, fileName) {
+    var obj = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = obj;
+    a.download = fileName;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () {
+      if (a.parentNode) a.parentNode.removeChild(a);
+      URL.revokeObjectURL(obj);
+    }, 4000);
+  }
+
+  // iPhone/iPad: share the ZIP as a file (no title/text/url). Called synchronously from the tap.
+  function shareZipFile(blob, fileName) {
+    var file;
+    try {
+      file = new File([blob], fileName, { type: 'application/zip' });
+    } catch (e) {
+      file = null;
+    }
+    if (file && navigator.share) {
+      var payload = { files: [file] };
+      var ok = true;
+      try { ok = !navigator.canShare || navigator.canShare(payload); } catch (e2) { ok = false; }
+      if (ok) {
+        navigator.share(payload).catch(function (err) {
+          if (err && err.name === 'AbortError') return;
+          downloadBlob(blob, fileName);
+        });
+        return;
+      }
+    }
+    downloadBlob(blob, fileName);
+  }
+
   function svgDataUrl(svg) {
     return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
   }
@@ -384,14 +775,42 @@
       qrDataUrl(url, function (dataUrl) {
         var img = card.querySelector('img');
         img.src = dataUrl;
-        card.querySelector('.btn-dl-png').href = dataUrl;
+        makeTransparentPng(dataUrl).then(function (transparentUrl) {
+          if (!transparentUrl) return;
+          card.querySelector('.btn-dl-png').href = transparentUrl;
+          var pngBytes = dataUrlToBytes(transparentUrl);
+          if (pngBytes) card._pngZip = zipStore(c.id + '-qr.png', pngBytes);
+        }).catch(function () {
+          setStatus($('createStatus'), '透明 PNG 整唔到，請重新整理再試', 'err');
+        });
         pngToJpeg(dataUrl, function (jpgUrl) {
           if (jpgUrl) card.querySelector('.btn-dl-jpg').href = jpgUrl;
         });
       });
       qrSvg(url, function (svgUrl) {
-        if (svgUrl) card.querySelector('.btn-dl-svg').href = svgUrl;
+        if (!svgUrl) return;
+        card.querySelector('.btn-dl-svg').href = svgUrl;
+        svgHrefToBytes(svgUrl).then(function (svgBytes) {
+          if (svgBytes && svgBytes.length) card._svgZip = zipStore(c.id + '-qr.svg', svgBytes);
+        }).catch(function () {});
       });
+      card.querySelector('.btn-dl-png').onclick = function (ev) {
+        var pngBtn = card.querySelector('.btn-dl-png');
+        var pngReady = (pngBtn.getAttribute('href') || '').indexOf('data:image/png') === 0 && !!card._pngZip;
+        if (!isAppleTouch()) {
+          if (!pngReady) {
+            ev.preventDefault();
+            setStatus($('createStatus'), 'PNG 仲未整好，請等一陣再撳', 'err');
+          }
+          return;
+        }
+        ev.preventDefault();
+        if (!pngReady) {
+          setStatus($('createStatus'), 'PNG 仲未整好，請等一陣再撳', 'err');
+          return;
+        }
+        shareZipFile(card._pngZip, c.id + '-qr.zip');
+      };
       card.querySelector('.btn-dl-svg').onclick = function (ev) {
         var a = card.querySelector('.btn-dl-svg');
         var href = a.getAttribute('href') || '';
@@ -400,35 +819,13 @@
           setStatus($('createStatus'), 'SVG 仲未整好，請等一陣再撳', 'err');
           return;
         }
-        var ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-        if (!ios) return;
+        if (!isAppleTouch()) return;
         ev.preventDefault();
-        try {
-          var pngHref = (card.querySelector('.btn-dl-png').getAttribute('href') || '');
-          if (pngHref.indexOf('data:image/png') !== 0) {
-            setStatus($('createStatus'), '圖片仲未整好，請等一陣再撳', 'err');
-            return;
-          }
-          var pngComma = pngHref.indexOf(',');
-          var pngBin = atob(pngHref.slice(pngComma + 1));
-          var pngBytes = new Uint8Array(pngBin.length);
-          for (var i = 0; i < pngBin.length; i++) pngBytes[i] = pngBin.charCodeAt(i);
-          var blob = new Blob([pngBytes], { type: 'image/png' });
-          var fileName = (a.getAttribute('download') || 'qr.svg').replace(/\.svg$/i, '') + '.png';
-          var file = new File([blob], fileName, { type: 'image/png' });
-          if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.share) {
-            navigator.share({ files: [file], title: file.name }).catch(function () {
-              var obj = URL.createObjectURL(blob);
-              window.open(obj, '_blank');
-            });
-            return;
-          }
-          var obj = URL.createObjectURL(blob);
-          var opened = window.open(obj, '_blank');
-          if (!opened) location.href = obj;
-        } catch (err) {
-          setStatus($('createStatus'), 'SVG 下載唔到：' + String(err && err.message ? err.message : err), 'err');
+        if (!card._svgZip) {
+          setStatus($('createStatus'), 'SVG 仲未整好，請等一陣再撳', 'err');
+          return;
         }
+        shareZipFile(card._svgZip, c.id + '-qr.zip');
       };
 
       card.querySelector('.btn-copy').onclick = function () {
