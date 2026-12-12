@@ -404,10 +404,18 @@
         if (!ios) return;
         ev.preventDefault();
         try {
-          var comma = href.indexOf(',');
-          var svg = decodeURIComponent(href.slice(comma + 1));
-          var blob = new Blob([svg], { type: 'image/svg+xml' });
-          var file = new File([blob], a.getAttribute('download') || 'qr.svg', { type: 'image/svg+xml' });
+          var pngHref = (card.querySelector('.btn-dl-png').getAttribute('href') || '');
+          if (pngHref.indexOf('data:image/png') !== 0) {
+            setStatus($('createStatus'), '圖片仲未整好，請等一陣再撳', 'err');
+            return;
+          }
+          var pngComma = pngHref.indexOf(',');
+          var pngBin = atob(pngHref.slice(pngComma + 1));
+          var pngBytes = new Uint8Array(pngBin.length);
+          for (var i = 0; i < pngBin.length; i++) pngBytes[i] = pngBin.charCodeAt(i);
+          var blob = new Blob([pngBytes], { type: 'image/png' });
+          var fileName = (a.getAttribute('download') || 'qr.svg').replace(/\.svg$/i, '') + '.png';
+          var file = new File([blob], fileName, { type: 'image/png' });
           if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.share) {
             navigator.share({ files: [file], title: file.name }).catch(function () {
               var obj = URL.createObjectURL(blob);
