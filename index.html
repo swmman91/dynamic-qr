@@ -140,7 +140,7 @@
     <div class="row">
       <button id="unlockBtn" type="button">解鎖管理</button>
     </div>
-    <div class="status" id="gateMsg">呢頁唔再經 Apps Script，所以 Safari 開到。掃碼轉址仍然用舊連結。</div>
+    <div class="status" id="gateMsg">呢頁同掃碼連結都唔再經 Apps Script，Safari 開到。</div>
   </div>
 
   <section id="admin" class="hidden">
@@ -214,9 +214,55 @@
     });
   }
 
+
+  function scanTargetId() {
+    try {
+      var q = new URLSearchParams(location.search);
+      return String(q.get('r') || '').trim();
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function showScanMessage(msg, link) {
+    document.body.innerHTML = '';
+    var wrap = document.createElement('main');
+    wrap.style.padding = '32px 20px';
+    wrap.style.textAlign = 'center';
+    var p = document.createElement('p');
+    p.textContent = msg;
+    wrap.appendChild(p);
+    if (link) {
+      var a = document.createElement('a');
+      a.href = link;
+      a.textContent = '如果冇自動跳轉，撳呢度';
+      a.style.color = '#fb923c';
+      wrap.appendChild(a);
+    }
+    document.body.appendChild(wrap);
+  }
+
+  function runPublicScan(id) {
+    showScanMessage('轉緊去目的地…');
+    api('scan', { id: id }).then(function (res) {
+      if (!res || !res.ok || !res.destination) {
+        showScanMessage((res && res.error) || '未能轉址。');
+        return;
+      }
+      var dest = String(res.destination);
+      if (!/^https?:\/\//i.test(dest)) {
+        showScanMessage('目的地網址無效。');
+        return;
+      }
+      showScanMessage('轉緊去目的地…', dest);
+      location.replace(dest);
+    }).catch(function (err) {
+      showScanMessage(String(err && err.message ? err.message : err));
+    });
+  }
+
   function scanUrl(id) {
-    var base = state.webAppUrl || API_BASE;
-    return base + (base.indexOf('?') >= 0 ? '&' : '?') + 'r=' + encodeURIComponent(id);
+    return 'https://swmman91.github.io/dynamic-qr/?r=' + encodeURIComponent(id);
   }
 
   function blobToDataUrl(blob, cb) {
@@ -346,6 +392,36 @@
       qrSvg(url, function (svgUrl) {
         if (svgUrl) card.querySelector('.btn-dl-svg').href = svgUrl;
       });
+      card.querySelector('.btn-dl-svg').onclick = function (ev) {
+        var a = card.querySelector('.btn-dl-svg');
+        var href = a.getAttribute('href') || '';
+        if (!href) {
+          ev.preventDefault();
+          setStatus($('createStatus'), 'SVG 仲未整好，請等一陣再撳', 'err');
+          return;
+        }
+        var ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        if (!ios) return;
+        ev.preventDefault();
+        try {
+          var comma = href.indexOf(',');
+          var svg = decodeURIComponent(href.slice(comma + 1));
+          var blob = new Blob([svg], { type: 'image/svg+xml' });
+          var file = new File([blob], a.getAttribute('download') || 'qr.svg', { type: 'image/svg+xml' });
+          if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.share) {
+            navigator.share({ files: [file], title: file.name }).catch(function () {
+              var obj = URL.createObjectURL(blob);
+              window.open(obj, '_blank');
+            });
+            return;
+          }
+          var obj = URL.createObjectURL(blob);
+          var opened = window.open(obj, '_blank');
+          if (!opened) location.href = obj;
+        } catch (err) {
+          setStatus($('createStatus'), 'SVG 下載唔到：' + String(err && err.message ? err.message : err), 'err');
+        }
+      };
 
       card.querySelector('.btn-copy').onclick = function () {
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -398,7 +474,7 @@
     setStatus($('createStatus'), '載入中…');
     return api('list').then(function (res) {
       if (!res || !res.ok) throw new Error((res && res.error) || '載入失敗');
-      state.webAppUrl = res.webAppUrl || API_BASE;
+      state.webAppUrl = 'https://swmman91.github.io/dynamic-qr/';
       state.codes = res.codes || [];
       showAdmin();
       setStatus($('createStatus'), '已載入 ' + state.codes.length + ' 個', 'ok');
@@ -456,6 +532,12 @@
     $('adminKey').value = '';
     showGate('已鎖上。再輸入密鑰先可以管理。', 'ok');
   };
+
+  var scanId = scanTargetId();
+  if (scanId) {
+    runPublicScan(scanId);
+    return;
+  }
 
   try {
     var saved = sessionStorage.getItem(KEY_STORE) || '';
